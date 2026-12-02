@@ -1,141 +1,32 @@
-// belief.mjs — sum-product belief propagation over the grid.
-//
-// One message round: every row and every column runs the line
-// forward-backward DP (line.mjs) with the current cell beliefs as priors,
-// producing per-line marginals. A cell's new belief is the odds-product of
-// its row and column marginals (the loopy belief-propagation combination).
-// Repeating a few rounds lets row and column information mix; the result
-// ranks unknown cells by confidence |p - 0.5| for branching.
-//
-// Fixed cells keep their value as belief. Priors are clamped away from
-// exactly 0/1 so no line is ever starved of a feasible completion.
-
-import { lineSolve } from './line.mjs';
-
-const PRIOR_LO = 0.002;
-const PRIOR_HI = 0.998;
-
-function clampPrior(p) {
-  if (p < PRIOR_LO) return PRIOR_LO;
-  if (p > PRIOR_HI) return PRIOR_HI;
-  return p;
+const DAMPING=0.6, MAX_MESSAGE=8, LINEAR_LIMIT=80;
+const SEPARATOR=0, END=1, IN_RUN=2, START_RUN=3;
+function makeLine(n,offset,stride,blocks){
+ const count=blocks.length===1&&blocks[0]===0?0:blocks.length; let span=Math.max(0,count-1);
+ for(let j=0;j<count;j++){if(!Number.isSafeInteger(blocks[j])||blocks[j]<=0)throw new RangeError('Invalid clue'); span+=blocks[j];}
+ if(span>n)return null; const states=new Uint8Array(span+2); let s=1;
+ for(let j=0;j<count;j++){if(j)states[s++]=SEPARATOR; states[s++]=START_RUN; states.fill(IN_RUN,s,s+blocks[j]-1); s+=blocks[j]-1;}
+ states[s]=END; return {n,offset,stride,states,end:s,slack:n-span};
 }
-
-// Scratch, grown on demand. All calls are sequential.
-let _rowVals = null;
-let _colVals = null;
-let _rowPrior = null;
-let _colPrior = null;
-let _rowMarg = null;
-let _colMarg = null;
-let _cap = 0;
-
-function ensureScratch(n) {
-  if (!_rowVals || _cap < n) {
-    _rowVals = new Int8Array(n);
-    _colVals = new Int8Array(n);
-    _rowPrior = new Float64Array(n);
-    _colPrior = new Float64Array(n);
-    _rowMarg = new Float64Array(n);
-    _colMarg = new Float64Array(n);
-    _cap = n;
-  }
-}
-
-// Compute beliefs in place.
-//   W, H: grid size; grid: Int8Array(W*H), -1/0/1.
-//   rowLines[i]: line object for row i; colLines[j]: for column j.
-//   rounds: message-passing rounds.
-//   beliefs: Float64Array(W*H), initialised to 0.5 (or the previous
-//     beliefs, to warm-start); on return holds the combined beliefs.
-//     Fixed cells are set to their value (0 or 1).
-// Returns total work charged (sum of line costs over all rounds).
-export function computeBeliefs(W, H, grid, rowLines, colLines, rounds, beliefs) {
-  const N = W * H;
-  const maxLen = W > H ? W : H;
-  ensureScratch(maxLen);
-  const rowVals = _rowVals;
-  const colVals = _colVals;
-  const rowPrior = _rowPrior;
-  const colPrior = _colPrior;
-  const rowMarg = _rowMarg;
-  const colMarg = _colMarg;
-  let work = 0;
-
-  for (let round = 0; round < rounds; round++) {
-    // Row messages.
-    for (let r = 0; r < H; r++) {
-      const off = r * W;
-      for (let c = 0; c < W; c++) {
-        rowVals[c] = grid[off + c];
-        rowPrior[c] = clampPrior(beliefs[off + c]);
-      }
-      const line = rowLines[r];
-      work += W * line.S;
-      if (lineSolve(line, rowVals, rowPrior, rowMarg)) {
-        for (let c = 0; c < W; c++) beliefs[off + c] = rowMarg[c];
-      } else {
-        // Infeasible under current priors should not happen (priors are
-        // soft); keep the previous belief.
-      }
-    }
-    // Column messages, combined into the belief in place.
-    for (let c = 0; c < W; c++) {
-      for (let r = 0; r < H; r++) {
-        colVals[r] = grid[r * W + c];
-        colPrior[r] = clampPrior(beliefs[r * W + c]);
-      }
-      const line = colLines[c];
-      work += H * line.S;
-      if (lineSolve(line, colVals, colPrior, colMarg)) {
-        for (let r = 0; r < H; r++) {
-          const idx = r * W + c;
-          const pr = beliefs[idx]; // row marginal (already combined in)
-          const pc = colMarg[r];
-          // Odds product of the two marginals.
-          const a = pr * pc;
-          const b = (1 - pr) * (1 - pc);
-          const s = a + b;
-          beliefs[idx] = s > 0 ? a / s : 0.5;
-        }
-      }
-    }
-    // Fixed cells keep their exact value.
-    for (let i = 0; i < N; i++) {
-      const v = grid[i];
-      if (v >= 0) beliefs[i] = v;
-    }
-  }
-  return work;
-}
-
-// Order the unknown cells by confidence, most confident first.
-//   beliefs: Float64Array(N); grid: Int8Array(N).
-//   reversed: tie-break by descending index instead of ascending (used by
-//     the alternate restart mode to diversify the search order).
-//   activity: optional Float64Array(N) of conflict activity; cells that
-//     took part in recent contradictions are preferred slightly.
-// Returns an array of cell indices (unknown cells only).
-export function orderCells(beliefs, grid, reversed, activity) {
-  const cells = [];
-  let maxAct = 0;
-  if (activity) {
-    for (let i = 0; i < grid.length; i++) {
-      if (grid[i] < 0 && activity[i] > maxAct) maxAct = activity[i];
-    }
-  }
-  for (let i = 0; i < grid.length; i++) {
-    if (grid[i] < 0) cells.push(i);
-  }
-  cells.sort((a, b) => {
-    let ca = Math.abs(beliefs[a] - 0.5);
-    let cb = Math.abs(beliefs[b] - 0.5);
-    if (activity && maxAct > 0) {
-      ca += 0.05 * (activity[a] / maxAct);
-      cb += 0.05 * (activity[b] / maxAct);
-    }
-    if (cb !== ca) return cb - ca;
-    return reversed ? b - a : a - b;
-  });
-  return cells;
+function logAdd(a,b){if(a<b)return b+Math.log1p(Math.exp(a-b)); if(b===-Infinity)return a; return a+Math.log1p(Math.exp(b-a));}
+export class Belief{
+ constructor(width,height,clues){this.width=width;this.height=height;this.lines=clues.map((b,i)=>makeLine(i<height?width:height,i<height?i*width:i-height,i<height?1:width,b));
+ const n=Math.max(width,height), cells=width*height; this.workPerSweep=0; let mf=0,mp=0;
+ for(const l of this.lines){if(!l)continue;const pitch=l.end+2; mf=Math.max(mf,(l.n+1)*pitch);mp=Math.max(mp,pitch);this.workPerSweep+=l.n+2*(l.end*(l.slack+1)-1);}
+ this.forward=new Float64Array(mf);this.backA=new Float64Array(mp);this.backB=new Float64Array(mp);this.empty=new Float64Array(n);this.filled=new Float64Array(n);
+ this.rowA=new Float64Array(cells);this.colA=new Float64Array(cells);this.rowB=new Float64Array(cells);this.colB=new Float64Array(cells);
+ }
+ rank(grid,sweeps=4,warm=false,staggered=false){let rows=this.rowA,cols=this.colA,nr=this.rowB,nc=this.colB;if(!warm){rows.fill(0);cols.fill(0);}let feasible=true;
+ for(let sw=0;sw<sweeps&&feasible;sw++){for(let i=0;i<this.lines.length;i++){const l=this.lines[i],row=i<this.height,incoming=row?cols:(staggered?nr:rows),out=row?nr:nc,prev=sw===0?null:(row?rows:cols);if(!l||!this.update(l,grid,incoming,out,prev)){feasible=false;break;}}[rows,nr]=[nr,rows];[cols,nc]=[nc,cols];}
+ this.rowA=rows;this.colA=cols;this.rowB=nr;this.colB=nc;const result=new Float64Array(grid.length);for(let i=0;i<grid.length;i++)result[i]=grid[i]===0?(feasible?rows[i]+cols[i]:0):(grid[i]===2?Infinity:-Infinity);return result;
+ }
+ update(l,grid,incoming,outgoing,previous){const {n,offset,stride,states,end,slack}=l,pitch=end+2,span=end-1,logarithmic=n>LINEAR_LIMIT,zero=logarithmic?-Infinity:0,one=logarithmic?0:1;
+ for(let i=0,c=offset;i<n;i++,c+=stride){const v=grid[c];if(v){this.empty[i]=v===1?one:zero;this.filled[i]=v===2?one:zero;}else{const o=incoming[c],weak=logarithmic?-Math.abs(o):Math.exp(-Math.abs(o));this.empty[i]=o>0?weak:one;this.filled[i]=o<0?weak:one;}}
+ const f=this.forward;f[0]=zero;f[1]=one;f[2]=zero;
+ for(let i=0,base=0;i<n;i++,base+=pitch){const lo=1+Math.max(0,i+1-slack),hi=1+Math.min(span,i+1),next=base+pitch,e=this.empty[i],b=this.filled[i];f[next+lo-1]=zero;f[next+hi+1]=zero;for(let s=lo;s<=hi;s++){const wait=states[s]&1?f[base+s]:zero,adv=f[base+s-1],weight=states[s-1]>=IN_RUN?b:e;f[next+s]=logarithmic?logAdd(wait+e,adv+weight):wait*e+adv*weight;}}
+ if(f[n*pitch+end]===zero)return false;let after=this.backA,before=this.backB;after[end-1]=zero;after[end]=one;after[end+1]=zero;
+ for(let i=n-1,c=offset+(n-1)*stride;i>=0;i--,c-=stride){const lo=1+Math.max(0,i-slack),hi=1+Math.min(span,i),base=i*pitch,e=this.empty[i],b=this.filled[i],unknown=grid[c]===0;let em=zero,bm=zero;before[lo-1]=zero;before[hi+1]=zero;
+ for(let s=lo;s<=hi;s++){const pre=f[base+s];if(pre===zero){before[s]=zero;continue;}const step=states[s],es=step&1?after[s]:(step===SEPARATOR?after[s+1]:zero),bs=step>=IN_RUN?after[s+1]:zero;if(logarithmic){before[s]=logAdd(e+es,b+bs);if(unknown){em=logAdd(em,pre+es);bm=logAdd(bm,pre+bs);}}else{before[s]=e*es+b*bs;if(unknown){em+=pre*es;bm+=pre*bs;}}}
+ if(unknown){const odds=logarithmic?bm-em:Math.log(bm)-Math.log(em),msg=Math.max(-MAX_MESSAGE,Math.min(MAX_MESSAGE,odds));outgoing[c]=previous===null?msg:0.4*previous[c]+DAMPING*msg;}const swap=after;after=before;before=swap;
+ }return true;
+ }
 }
